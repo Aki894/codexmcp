@@ -9,7 +9,7 @@ description = "FastMCP server wrapping the Codex CLI."
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "mcp[cli]>=1.20.0",
+    "mcp[cli]>=1.20.0,<2",
     "pydantic>=2.0",
 ]
 authors = [
@@ -35,3 +35,14 @@ packages = ["src/codexmcp"]
 
 [tool.hatch.build.targets.sdist]
 include = ["src/codexmcp", "README.md", "LICENSE"]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.24",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+asyncio_default_fixture_loop_scope = "function"
