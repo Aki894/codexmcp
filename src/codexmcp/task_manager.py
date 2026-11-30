@@ -9,7 +9,6 @@ from contextlib import suppress
 from dataclasses import asdict, dataclass, field
 import io
 import json
-import os
 from pathlib import Path
 import re
 import tempfile
@@ -18,7 +17,7 @@ import time
 from typing import Any
 from uuid import uuid4
 
-from .codex_launcher import build_codex_command
+from .codex_launcher import build_codex_command, build_subprocess_env
 from .rollout_quota import AccountPreflightQuota, QuotaTracker, TaskQuota, read_account_preflight_quota
 from .watchdog import TaskWatchdog, WatchdogConfig, WatchdogVerdict
 from .win_job import ManagedSubprocess
@@ -299,9 +298,7 @@ class TaskManager:
                 if task.session_id:
                     self._register_quota(task, task.session_id, preflight)
                 if not task.wake.is_set():
-                    env = os.environ.copy()
-                    if self.codex_home is not None:
-                        env["CODEX_HOME"] = os.fspath(self.codex_home)
+                    env = build_subprocess_env(command, self.codex_home)
                     with self._process_lock:
                         if self._closing:
                             raise RuntimeError("Task manager is shutting down")

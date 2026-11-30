@@ -370,7 +370,8 @@ class TaskWatchdog:
     def _sample_activity(self, now: float, sample: JobActivitySample | None) -> None:
         previous = self._last_sample
         self._last_sample = (now, sample) if sample is not None else None
-        if sample is None or previous is None or not self._active_commands:
+        if (sample is None or not sample.has_activity_counters or previous is None
+                or not previous[1].has_activity_counters or not self._active_commands):
             self._idle_since = None
             return
         previous_at, old = previous

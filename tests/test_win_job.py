@@ -1,6 +1,7 @@
 import ctypes
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import time
@@ -150,6 +151,6 @@ def test_posix_managed_subprocess_uses_new_session(tmp_path):
             assert int(process.stdout.readline()) == process.pid
             assert process.sample_activity().active_processes == 1
             assert process.kill_tree() == 0
-            assert process.wait(timeout=5) == -9
+            assert process.wait(timeout=5) == -signal.SIGTERM
         finally:
             process.kill_tree()

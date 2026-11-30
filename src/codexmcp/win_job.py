@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import ctypes
+from contextlib import suppress
 from dataclasses import dataclass
 import os
+from pathlib import Path
+import re
 import signal
 import subprocess
+import sys
 import threading
 import time
 import weakref
@@ -17,6 +21,9 @@ _BASIC_AND_IO_ACCOUNTING = 8
 _EXTENDED_LIMIT = 9
 _CREATE_SUSPENDED = 0x00000004
 _WINDOWS = os.name == "nt"
+_PROC = Path("/proc")
+_TICKS_PER_SECOND = 10_000_000
+_PS_TIME = re.compile(r"(?:(?:(\d+)-)?(\d+):)?(\d+):(\d+)(?:\.(\d+))?")
 
 
 class JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
@@ -75,10 +82,11 @@ class JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION(ctypes.Structure):
     ]
 
 
-assert ctypes.sizeof(JOBOBJECT_BASIC_LIMIT_INFORMATION) == 64
-assert ctypes.sizeof(IO_COUNTERS) == 48
-assert ctypes.sizeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION) == 144
-assert ctypes.sizeof(JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION) == 96
+if _WINDOWS and ctypes.sizeof(ctypes.c_void_p) == 8:
+    assert ctypes.sizeof(JOBOBJECT_BASIC_LIMIT_INFORMATION) == 64
+    assert ctypes.sizeof(IO_COUNTERS) == 48
+    assert ctypes.sizeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION) == 144
+    assert ctypes.sizeof(JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION) == 96
 
 
 if _WINDOWS:
@@ -116,10 +124,74 @@ class JobActivitySample:
     read_bytes: int = 0
     write_bytes: int = 0
     other_bytes: int = 0
+    has_activity_counters: bool = True
 
     @property
     def cpu_time_100ns(self) -> int:
         return self.user_time_100ns + self.kernel_time_100ns
+
+
+def _sample_proc_group(pgid: int) -> JobActivitySample:
+    processes = list(_PROC.iterdir())
+    clock_ticks = os.sysconf("SC_CLK_TCK")
+    if clock_ticks <= 0:
+        raise ValueError("Invalid SC_CLK_TCK")
+    active = user = kernel = read = written = 0
+    has_counters = True
+    for process in processes:
+        if not process.name.isdecimal():
+            continue
+        try:
+            # comm can contain spaces and closing parentheses.
+            stat = (process / "stat").read_bytes().rsplit(b")", 1)[1].split()
+            if int(stat[2]) != pgid or stat[0] in (b"Z", b"X"):
+                continue
+            user_ticks, kernel_ticks = int(stat[11]), int(stat[12])
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except (OSError, IndexError, ValueError):
+            has_counters = False
+            continue
+        active += 1
+        user += user_ticks
+        kernel += kernel_ticks
+        try:
+            io = dict(line.split(b":", 1) for line in (process / "io").read_bytes().splitlines())
+            read_bytes, write_bytes = int(io[b"read_bytes"]), int(io[b"write_bytes"])
+        except (OSError, KeyError, ValueError):
+            has_counters = False
+        else:
+            read += read_bytes
+            written += write_bytes
+    return JobActivitySample(
+        active, user * _TICKS_PER_SECOND // clock_ticks,
+        kernel * _TICKS_PER_SECOND // clock_ticks, read, written,
+        has_activity_counters=has_counters,
+    )
+
+
+def _sample_ps_group(pgid: int) -> JobActivitySample:
+    result = subprocess.run(
+        ["ps", "-A", "-o", "pgid=,time="],
+        capture_output=True, check=True, text=True, timeout=2,
+        env={**os.environ, "LC_ALL": "C"},
+    )
+    active = cpu = 0
+    has_counters = True
+    for line in result.stdout.splitlines():
+        fields = line.split(maxsplit=1)
+        if not fields or fields[0] != str(pgid):
+            continue
+        active += 1
+        match = _PS_TIME.fullmatch(fields[1].strip()) if len(fields) == 2 else None
+        if match is None:
+            has_counters = False
+            continue
+        days, hours, minutes, seconds = (int(part or 0) for part in match.groups()[:4])
+        fraction = (match[5] or "")[:7].ljust(7, "0")
+        cpu += (((days * 24 + hours) * 60 + minutes) * 60 + seconds) * _TICKS_PER_SECOND
+        cpu += int(fraction)
+    return JobActivitySample(active, user_time_100ns=cpu, has_activity_counters=has_counters)
 
 
 def _create_job() -> int | None:
@@ -190,29 +262,42 @@ class ManagedSubprocess(subprocess.Popen):
             raise OSError(f"NtResumeProcess failed with NTSTATUS 0x{status & 0xFFFFFFFF:08X}")
 
     def sample_activity(self) -> JobActivitySample:
-        """Query the job. Fallbacks report presence only, without CPU or I/O counters."""
+        """Sample the job or process group, falling back to presence when needed."""
         with self._tree_lock:
             return self._sample_activity()
 
     def _sample_activity(self) -> JobActivitySample:
         if self._final_activity is not None:
             return self._final_activity
-        if self._job is None:
+        if not _WINDOWS:
             self.poll()
-            if _WINDOWS:
-                return JobActivitySample(int(self.returncode is None))
             try:
-                os.killpg(self.pid, 0)
-            except ProcessLookupError:
-                return JobActivitySample(0)
-            return JobActivitySample(1)
+                if sys.platform.startswith("linux"):
+                    sample = _sample_proc_group(self.pid)
+                else:
+                    sample = _sample_ps_group(self.pid)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                sample = JobActivitySample(0, has_activity_counters=False)
+            if not sample.has_activity_counters and not sample.active_processes:
+                active = 1
+                try:
+                    os.killpg(self.pid, 0)
+                except ProcessLookupError:
+                    active = 0
+                except PermissionError:
+                    pass
+                return JobActivitySample(active, has_activity_counters=False)
+            return sample
+
+        if self._job is None:
+            return JobActivitySample(int(self.poll() is None), has_activity_counters=False)
 
         accounting = JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION()
         if not _kernel32.QueryInformationJobObject(
             self._job, _BASIC_AND_IO_ACCOUNTING,
             ctypes.byref(accounting), ctypes.sizeof(accounting), None,
         ):
-            raise ctypes.WinError(ctypes.get_last_error())
+            return JobActivitySample(int(self.poll() is None), has_activity_counters=False)
         return JobActivitySample(
             accounting.BasicInfo.ActiveProcesses,
             accounting.BasicInfo.TotalUserTime,
@@ -247,9 +332,15 @@ class ManagedSubprocess(subprocess.Popen):
                         self.kill()
                 elif not _WINDOWS:
                     try:
-                        os.killpg(self.pid, signal.SIGKILL)
-                    except ProcessLookupError:
+                        os.killpg(self.pid, signal.SIGTERM)
+                    except (ProcessLookupError, PermissionError):
                         pass
+                    else:
+                        time.sleep(0.2)
+                    with suppress(ProcessLookupError, PermissionError):
+                        os.killpg(self.pid, signal.SIGKILL)
+                    with suppress(subprocess.TimeoutExpired):
+                        self.wait(timeout=0.5)
 
                 deadline = time.monotonic() + max(0.0, wait_drain_sec)
                 sample = self._sample_activity()

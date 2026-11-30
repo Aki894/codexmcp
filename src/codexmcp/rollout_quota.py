@@ -11,9 +11,7 @@ from pathlib import Path
 from threading import RLock
 from typing import Any
 
-
-def _codex_home(codex_home: str | Path | None) -> Path:
-    return Path(codex_home or os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+from .codex_launcher import resolve_codex_home
 
 
 def find_rollout_file(
@@ -23,7 +21,7 @@ def find_rollout_file(
     today: date | None = None,
 ) -> Path | None:
     """Find the newest rollout for a thread, including continuation files."""
-    return _find_rollout(_codex_home(codex_home) / "sessions", thread_id, today or date.today(), set())
+    return _find_rollout(resolve_codex_home(codex_home) / "sessions", thread_id, today or date.today(), set())
 
 
 def _find_rollout(
@@ -71,7 +69,7 @@ class RolloutTailer:
         recent_growth_seconds: float = 5.0,
     ) -> None:
         self.thread_id = thread_id
-        self.sessions = _codex_home(codex_home) / "sessions"
+        self.sessions = resolve_codex_home(codex_home) / "sessions"
         self.path: Path | None = None
         self.offset = 0
         self.partial_buf = b""
@@ -138,6 +136,9 @@ class AccountPreflightQuota:
     window_7d: QuotaWindow | None
     rate_limit_reached_type: str | None
     expired: bool
+    primary: QuotaWindow | None = None
+    secondary: QuotaWindow | None = None
+    tier: str | None = None
 
     @property
     def account_5h_used_pct(self) -> float | None:
@@ -158,20 +159,28 @@ def _number(value: Any) -> float | None:
     return None
 
 
+def _parse_quota_window(candidate: Any) -> tuple[float, QuotaWindow] | None:
+    if not isinstance(candidate, dict):
+        return None
+    minutes = _number(candidate.get("window_minutes"))
+    used = _number(candidate.get("used_percent"))
+    reset = _number(candidate.get("resets_at"))
+    if minutes is None or used is None or reset is None or used < 0:
+        return None
+    return minutes, QuotaWindow(used, reset)
+
+
 def _quota_windows(limits: Mapping[str, Any]) -> dict[str, QuotaWindow]:
     windows = {}
     for candidate in limits.values():
-        if not isinstance(candidate, dict):
+        parsed = _parse_quota_window(candidate)
+        if parsed is None:
             continue
-        minutes = _number(candidate.get("window_minutes"))
-        used = _number(candidate.get("used_percent"))
-        reset = _number(candidate.get("resets_at"))
-        if minutes is None or used is None or reset is None or used < 0:
-            continue
+        minutes, window = parsed
         if 290 <= minutes <= 310:
-            windows["5h"] = QuotaWindow(used, reset)
+            windows["5h"] = window
         elif 10050 <= minutes <= 10110:
-            windows["7d"] = QuotaWindow(used, reset)
+            windows["7d"] = window
     return windows
 
 
@@ -206,7 +215,7 @@ def read_account_preflight_quota(
     """
     now = time.time() if now is None else now
     latest = None
-    for path in sorted((_codex_home(codex_home) / "sessions").rglob("rollout-*.jsonl")):
+    for path in sorted((resolve_codex_home(codex_home) / "sessions").rglob("rollout-*.jsonl")):
         try:
             with path.open("rb") as rollout:
                 for line in rollout:
@@ -222,12 +231,18 @@ def read_account_preflight_quota(
                     limits = payload.get("rate_limits")
                     if not isinstance(limits, dict) or not (windows := _quota_windows(limits)):
                         continue
+                    primary = _parse_quota_window(limits.get("primary"))
+                    secondary = _parse_quota_window(limits.get("secondary"))
+                    tier = limits.get("plan_type")
                     latest = AccountPreflightQuota(
                         timestamp=timestamp,
                         window_5h=windows.get("5h"),
                         window_7d=windows.get("7d"),
                         rate_limit_reached_type=_reached_type(limits),
                         expired=any(window.resets_at <= now for window in windows.values()),
+                        primary=primary[1] if primary is not None else None,
+                        secondary=secondary[1] if secondary is not None else None,
+                        tier=tier if isinstance(tier, str) else None,
                     )
         except OSError:
             continue
@@ -327,7 +342,7 @@ class QuotaTracker:
         *,
         preflight: AccountPreflightQuota | None = None,
     ) -> None:
-        self.codex_home = _codex_home(codex_home)
+        self.codex_home = resolve_codex_home(codex_home)
         self._lock = RLock()
         self._tasks: dict[str, _Task] = {}
         self._windows: dict[str, _WindowCounter] = {}

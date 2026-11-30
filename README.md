@@ -2,293 +2,159 @@
 
 <div align="center">
 
+**异步化 + 预算可控的跨平台 Codex MCP Server（基于 `GuDaStudio/codexmcp` 二开增强）**
 
-**让 Claude Code 与 Codex 无缝协作** 
-
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT) [![Python Version](https://img.shields.io/badge/python-3.12+-blue.svg)](https://www.python.org/downloads/) [![MCP Compatible](https://img.shields.io/badge/MCP-Compatible-green.svg)](https://modelcontextprotocol.io)[![Share](https://img.shields.io/badge/share-000000?logo=x&logoColor=white)](https://x.com/intent/tweet?text=CodexMCP：让%20Claude%20Code%20与%20Codex%20无缝协作%20https://github.com/GuDaStudio/codexmcp%20%23AI%20%23Coding%20%23MCP) [![Share](https://img.shields.io/badge/share-1877F2?logo=facebook&logoColor=white)](https://www.facebook.com/sharer/sharer.php?u=https://github.com/GuDaStudio/codexmcp) [![Share](https://img.shields.io/badge/share-FF4500?logo=reddit&logoColor=white)](https://www.reddit.com/submit?title=CodexMCP：让%20Claude%20Code%20与%20Codex%20无缝协作&url=https://github.com/GuDaStudio/codexmcp) [![Share](https://img.shields.io/badge/share-0088CC?logo=telegram&logoColor=white)](https://t.me/share/url?url=https://github.com/GuDaStudio/codexmcp&text=CodexMCP：让%20Claude%20Code%20与%20Codex%20无缝协作)
-
-
-⭐ 在GitHub上给我们点星~您的支持对我们意义重大！ 🙏😊
-
-[English](./docs/README_EN.md) | 简体中文
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT) [![Python Version](https://img.shields.io/badge/python-3.12+-blue.svg)](https://www.python.org/downloads/) [![MCP Compatible](https://img.shields.io/badge/MCP-Compatible-green.svg)](https://modelcontextprotocol.io)
 
 </div>
 
 ---
 
-## 一、项目简介 
+## 一、核心升级特性
 
-在当前 AI 辅助编程生态中，**Claude Code** 擅长架构设计与全局思考，而 **Codex** 在代码生成与细节优化上表现卓越。**CodexMCP** 作为两者之间的桥梁，通过 MCP 协议让它们优势互补：
+本分支基于 [`GuDaStudio/codexmcp`](https://github.com/GuDaStudio/codexmcp) 进行深度改造，面向 **Google Antigravity / Claude Code / Cursor** 与 **ChatGPT Plus Codex CLI 订阅** 工作流，解决长任务 180 秒硬超时、子进程残留、死循环与额度空烧问题：
 
-- **Claude Code**：负责需求分析、架构规划、代码重构
-- **Codex**：负责算法实现、bug 定位、代码审查
-- **CodexMCP**：管理会话上下文，支持多轮对话与并行任务
-
-相比官方 Codex MCP 实现，CodexMCP 引入了**会话持久化**、**并行执行**和**推理追踪**等企业级特性，让 AI 编程助手之间的协作更加智能高效。CodexMCP 与官方 Codex MCP 区别一览：
-
-
-| 特性 | 官方版 | CodexMCP |
-|------|--------|----------|
-| 基本 Codex 调用 | √ | √ |
-| 多轮对话 | × | √ |
-| 推理详情追踪 | × | √ |
-| 并行任务支持 | ×  | √  |
-| 错误处理 | ×  | √  |
-
+- **4 工具双通道异步架构**：
+  - `codex`：兼容原版 10 参数的短任务快路径；超过 `sync_timeout_sec`（默认 120s）自动升格为后台任务并返回 `task_id`，不撞客户端 180 秒超时墙。
+  - `codex_start`：长任务 / 并行任务入口，自带前置额度预检与单任务预算红线，毫秒级返回 `task_id`。
+  - `codex_status`：支持有界长轮询（`wait_seconds=25`，硬顶 45s）与增量 `cursor` 分页（运行态响应严格压缩在 1.5 KB 以内），传 `task_id=None` 总览活跃与近期任务。
+  - `codex_cancel`：幂等中止并原子清理整棵子进程树，回收 `SESSION_ID`、已改文件列表与额度增幅。
+- **跨平台进程树隔离与活性感知**：
+  - **Windows**：绕过 `codex.cmd` 直启 `node.exe + codex.js`（`CREATE_SUSPENDED | CREATE_NO_WINDOW`），单任务独占 Windows Job Object（`KILL_ON_JOB_CLOSE`），中止或崩溃时内核级原子清空全部孙进程。
+  - **macOS（Apple Silicon / Intel）& Linux**：独立进程组（`start_new_session=True`），`SIGTERM` 优雅缓冲后 `SIGKILL` 回收；自动探测 Homebrew（`/opt/homebrew/bin`）、`/usr/local/bin`、`~/.local/bin`、`~/.npm-global/bin`、`volta`、`bun`、`pnpm` 与 `nvm` 安装路径；通过 `/proc`（Linux）或 `ps`（macOS）采样进程组真实 CPU/I/O，不可读取时自动关闭静默误杀。
+- **实时 Rollout 额度追踪与三维主动看门狗**：
+  - 增量监听 `~/.codex/sessions/**/rollout-*.jsonl`（支持跨零点、续接文件、半行缓冲、`window_minutes` 归一化及防震荡保护）。
+  - 内置死循环检测（L1–L4）、4 阶段 OS 活性静默检测及 P0–P3 额度/折算 Token 熔断；`exit_code == 0` 但缺失 `turn.completed` 时严格标为 `stall`。
+- **开箱即用 CLI 辅助命令**：
+  - `codexmcp --quota`：跨平台输出当前本地 Codex 账号的 5 小时与 7 天窗口用量 JSON。
+  - `codexmcp --init-profiles`：一键在 `~/.codex/` 生成 5 套关闭桌面插件与内部多代理的瘦身配置（`mcp-luna` / `mcp-sol` / `mcp-astra` / `mcp-terra` / `astra-xhigh`）。
 
 ---
 
-## 二、快速开始
+## 二、跨平台快速开始（Windows / macOS / Linux）
 
-### 0. 前置要求
+### 1. 前置依赖
+1. 安装并登录 **Codex CLI**（使用 ChatGPT 订阅即可，无需配置 `OPENAI_API_KEY`）：
+   ```bash
+   npm install -g @openai/codex
+   codex login
+   codex login status
+   ```
+2. 安装 **uv**（自带/自动管理 Python 3.12+）：
+   - **macOS / Linux**：
+     ```bash
+     curl -LsSf https://astral.sh/uv/install.sh | sh
+     ```
+   - **Windows (PowerShell)**：
+     ```powershell
+     powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
+     ```
 
-请确保您已成功**安装**和**配置**claude code与codex两个编程工具。
-- [Claude Code 安装指南](https://docs.claude.com/docs/claude-code)
-- [Codex CLI 安装指南](https://developers.openai.com/codex/quickstart)
-
-> [!IMPORTANT]
-> 请确保您的claude code版本在v2.0.56以上；codex cli版本在v0.61.0以上！
-
-请确保您已成功安装[uv工具](https://docs.astral.sh/uv/getting-started/installation/)：
-
-- Windows
-  在Powershell中运行以下命令：
-  ```
-  powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
-  ```
-
-- Linux/macOS
-  使用curl/wget下载并安装:
-  ```
-  curl -LsSf https://astral.sh/uv/install.sh | sh #使用curl
-
-  wget -qO- https://astral.sh/uv/install.sh | sh #使用wget
-  ```
-
-**注意，我们极力推荐Windows用户在WSL中运行本项目！**
-
-<!-- 如果您正在为订阅和配置而忧愁，我们非常欢迎您[积极联系我们](https://cc.guda.studio)。 -->
-
-### 1. 安装步骤
-
-**1.1** 移除官方 Codex MCP（如果已安装）。
-
+### 2. 克隆仓库并安装依赖
 ```bash
-claude mcp remove codex
+git clone https://github.com/Aki894/codexmcp.git
+cd codexmcp
+git checkout feat/async-watchdog-budget   # 若已合并到 main 可跳过此行
+uv sync
 ```
 
-**1.2** 安装 CodexMCP。
-
+### 3. 初始化瘦身 Profile 与验证额度探针
 ```bash
-claude mcp add codex -s user --transport stdio -- uvx --from git+https://github.com/GuDaStudio/codexmcp.git codexmcp
+# 在 ~/.codex/ 生成 mcp-luna / mcp-sol / mcp-astra / mcp-terra / astra-xhigh（已存在则跳过，加 --force 覆盖）
+uv run codexmcp --init-profiles
+
+# 查看当前本地缓存的 5 小时与 7 天额度快照
+uv run codexmcp --quota
 ```
 
-**1.3** 验证安装。在 **终端** 中运行：
+> 建议同时在 `~/.codex/config.toml` 关闭日常交互后台守护进程：`[features]` 下设置 `daemon_auto_start = false`。
 
-```
-claude mcp list
-```
+### 4. 配置 Antigravity `mcp_config.json`
 
-> [!IMPORTANT]
-> 如果看到如下描述，说明安装成功！
->  `codex: uvx --from git+https://github.com/GuDaStudio/codexmcp.git codexmcp - ✓ Connected` 
+先用 `which uv`（macOS/Linux）或 `(Get-Command uv).Source`（Windows）查出 `uv` 绝对路径，写入全局配置：
 
-**1.4** 可选择默认允许claude code自动与codex交互，在`~/.claude/settings.json`添加 `mcp__codex__codex` allow项
-![](images/image.png)
-
-### 2. 配置claude code提示词（可选）
-
-为使claude code更好完成与codex的协同工作，我们**极力推荐您在 `~/.claude/CLAUDE.md`中添加以下内容**
-
-<details>
-<summary>展开查看prompt</summary>
-
-
-```
-## Core Instruction for CodeX MCP
-
-在任何时刻，你必须思考当前过程可以如何与codex进行协作，如何调用Codex 为你提供的MCP工具作为你客观全面分析的保障。
-其中你**务必执行**以下几个步骤：
-**1** 在你对用户需求形成初步分析后，将用户需求、初始思路告知codex，并要求其完善需求分析和实施计划。
-**2** 在实施具体编码任务前，**必须向codex索要代码实现原型（要求codex仅给出unified diff patch，严禁对代码做任何真实修改）**。在获取代码原型后，你**只能以此为逻辑参考，再次对代码修改进行重写**，形成企业生产级别、可读性极高、可维护性极高的代码后，才能实施具体编程修改任务。
-**3** 无论何时，只要完成切实编码行为后，**必须立即使用codex review代码改动和对应需求完成程度**。
-**4** codex只能给出参考，你**必须有自己的思考，甚至需要对codex的回答提出置疑**。尽信书则不如无书，你与codex的最终使命都是达成统一、全面、精准的意见，所以你们必须不断争辩已找到通向真理的唯一途径。
-
-
-## Codex Tool Invocation Specification
-
- 1. 工具概述
-
-  codex MCP 提供了一个工具 `codex`，用于执行 AI 辅助的编码任务。该工具**通过 MCP 协议调用**，无需使用命令行。
-
-  2. 工具参数
-
-  **必选**参数：
-  - PROMPT (string): 发送给 codex 的任务指令
-  - cd (Path): codex 执行任务的工作目录根路径
-
-  可选参数：
-  - sandbox (string): 沙箱策略，可选值：
-    - "read-only" (默认): 只读模式，最安全
-    - "workspace-write": 允许在工作区写入
-    - "danger-full-access": 完全访问权限
-  - SESSION_ID (UUID | null): 用于继续之前的会话以与codex进行多轮交互，默认为 None（开启新会话）
-  - skip_git_repo_check (boolean): 是否允许在非 Git 仓库中运行，默认 False
-  - return_all_messages (boolean): 是否返回所有消息（包括推理、工具调用等），默认 False
-  - image (List[Path] | null): 附加一个或多个图片文件到初始提示词，默认为 None
-  - model (string | null): 指定使用的模型，默认为 None（使用用户默认配置）
-  - yolo (boolean | null): 无需审批运行所有命令（跳过沙箱），默认 False
-  - profile (string | null): 从 `~/.codex/config.toml` 加载的配置文件名称，默认为 None（使用用户默认配置）
-
-  返回值：
+- **Windows**（`%USERPROFILE%\.gemini\config\mcp_config.json`）：
+  ```json
   {
-    "success": true,
-    "SESSION_ID": "uuid-string",
-    "agent_messages": "agent回复的文本内容",
-    "all_messages": []  // 仅当 return_all_messages=True 时包含
+    "mcpServers": {
+      "codex": {
+        "command": "C:\\Users\\<你的用户名>\\.local\\bin\\uv.exe",
+        "args": ["--directory", "D:\\Documents\\Github\\codexmcp", "run", "codexmcp"],
+        "timeoutSeconds": 240,
+        "env": {
+          "PATH": "C:\\Users\\<你的用户名>\\AppData\\Roaming\\npm;C:\\Program Files\\nodejs;C:\\Users\\<你的用户名>\\.local\\bin;C:\\Program Files\\Git\\cmd;C:\\WINDOWS\\system32;C:\\WINDOWS",
+          "CODEXMCP_DEFAULT_PROFILE": "mcp-sol",
+          "CODEXMCP_MAX_5H_DELTA_PCT": "15.0",
+          "CODEXMCP_MAX_7D_DELTA_PCT": "5.0"
+        }
+      }
+    }
   }
-  或失败时：
+  ```
+
+- **macOS（Apple Silicon / Intel）& Linux**（`~/.gemini/config/mcp_config.json`）：
+  ```json
   {
-    "success": false,
-    "error": "错误信息"
+    "mcpServers": {
+      "codex": {
+        "command": "/Users/<你的用户名>/.local/bin/uv",
+        "args": ["--directory", "/Users/<你的用户名>/codexmcp", "run", "codexmcp"],
+        "timeoutSeconds": 240,
+        "env": {
+          "PATH": "/opt/homebrew/bin:/usr/local/bin:/Users/<你的用户名>/.local/bin:/usr/bin:/bin",
+          "CODEXMCP_DEFAULT_PROFILE": "mcp-sol",
+          "CODEXMCP_MAX_5H_DELTA_PCT": "15.0",
+          "CODEXMCP_MAX_7D_DELTA_PCT": "5.0"
+        }
+      }
+    }
   }
-
-  3. 使用方式
-
-  开启新对话：
-  - 不传 SESSION_ID 参数（或传 None）
-  - 工具会返回新的 SESSION_ID 用于后续对话
-
-  继续之前的对话：
-  - 将之前返回的 SESSION_ID 作为参数传入
-  - 同一会话的上下文会被保留
-
-  4. 调用规范
-
-  **必须遵守**：
-  - 每次调用 codex 工具时，必须保存返回的 SESSION_ID，以便后续继续对话
-  - cd 参数必须指向存在的目录，否则工具会静默失败
-  - 严禁codex对代码进行实际修改，使用 sandbox="read-only" 以避免意外，并要求codex仅给出unified diff patch即可
-
-  推荐用法：
-  - 如需详细追踪 codex 的推理过程和工具调用，设置 return_all_messages=True
-  - 对于精准定位、debug、代码原型快速编写等任务，优先使用 codex 工具
-
-  5. 注意事项
-
-  - 会话管理：始终追踪 SESSION_ID，避免会话混乱
-  - 工作目录：确保 cd 参数指向正确且存在的目录
-  - 错误处理：检查返回值的 success 字段，处理可能的错误
-
-```
-
-</details>
-
-
+  ```
 
 ---
 
 ## 三、工具说明
 
-<details>
-<summary>点击查看codex工具参数说明</summary>
+### 1. `codex`（短任务同步 + 超时自动升格）
+- 完整保留原版 10 参数：`PROMPT`、`cd`、`sandbox`（默认 `"read-only"`）、`SESSION_ID`、`skip_git_repo_check`、`return_all_messages`、`image`、`model`、`yolo`、`profile`。
+- 新增参数：
+  - `sync_timeout_sec`（默认 `120`）：同步等待上限；
+  - `promote_on_timeout`（默认 `True`）：超时仍在运行则不中断进程，直接返回 `{"status": "promoted_to_async", "task_id": "...", "SESSION_ID": "..."}` 供 `codex_status` 接管。
 
-| 参数 | 类型 | 必填 | 默认值 | 说明 |
-|------|------|------|--------|------|
-| `PROMPT` | `str` | ✅ | - | 发送给 Codex 的任务指令 |
-| `cd` | `Path` | ✅ | - | Codex 工作目录根路径 |
-| `sandbox` | `Literal` | ❌ | `"read-only"` | 沙箱策略：`read-only` / `workspace-write` / `danger-full-access` |
-| `SESSION_ID` | `UUID \| None` | ❌ | `None` | 会话 ID（None 则开启新会话） |
-| `skip_git_repo_check` | `bool` | ❌ | `False` | 是否允许在非 Git 仓库运行 |
-| `return_all_messages` | `bool` | ❌ | `False` | 是否返回完整推理信息 |
-| `image` | `List[Path] \| None` | ❌ | `None` | 附加图片文件到初始提示词 |
-| `model` | `str \| None` | ❌ | `None` | 指定使用的模型（默认使用用户配置） |
-| `yolo` | `bool \| None` | ❌ | `False` | 无需审批运行所有命令（跳过沙箱） |
-| `profile` | `str \| None` | ❌ | `None` | 从 `~/.codex/config.toml` 加载的配置文件名称 |
+### 2. `codex_start`（长任务 / 并行任务启动）
+- 在 `codex` 参数基础上支持：`max_runtime_sec`（默认 `900`）、`max_5h_quota_delta_pct`（默认 `15.0`）、`max_7d_quota_delta_pct`（默认 `5.0`）、`max_commands`（默认 `40`）、`initial_wait_sec`（默认 `0`）。
+- 启动前先检查最新账户快照，若 5h ≥ 92% 或触发服务端限流直接返回 `status: "quota_exhausted"`。
 
-</details>
+### 3. `codex_status`（有界长轮询与增量游标）
+- 参数：`task_id`（`None` 时返回 `active` / `recent` 总览）、`wait_seconds`（默认 `25`，硬顶 `45`）、`cursor`（传入上次返回的 `next_cursor`）、`include_all_messages`（仅终态返回完整事件）。
+- 状态机终态包含：`done`、`stall`（`exit_code == 0` 但缺失 `turn.completed`）、`failed`、`cancelled`、`aborted_loop`、`aborted_silence`、`aborted_quota`、`aborted_timeout`。
 
-<details>
-<summary>点击查看codex工具返回值结构</summary>
-
-**成功时：**
-```json
-{
-  "success": true,
-  "SESSION_ID": "550e8400-e29b-41d4-a716-446655440000",
-  "agent_messages": "Codex 的回复内容...",
-  "all_messages": [...]  // 仅当 return_all_messages=True 时包含
-}
-```
-
-**失败时：**
-```json
-{
-  "success": false,
-  "error": "错误信息描述"
-}
-```
-
-</details>
+### 4. `codex_cancel`（原子清理取消）
+- 参数：`task_id`、`reason`（默认 `"user_requested"`）。幂等终止进程树并返回 `SESSION_ID`、`changed_files` 与 `quota` 增量。
 
 ---
 
-## 四、FAQ
+## 四、常用环境变量
 
-<details>
-<summary>Q1: 是否需要额外付费？</summary>
-
- **CodexMCP 本身完全免费开源，无需任何额外付费！** 
-
-</details>
-
-<details>
-<summary>Q2: 并行调用会冲突吗？</summary>
-
-不会。每个调用使用独立的 `SESSION_ID`，完全隔离。
-
-</details>
-
+| 变量名 | 说明 | 默认值 |
+| :--- | :--- | :--- |
+| `CODEXMCP_DEFAULT_PROFILE` | 未显式传 `profile` 时的默认配置名（仅当本地存在该配置时生效） | 未设置 |
+| `CODEXMCP_MAX_5H_DELTA_PCT` | 单任务 5 小时窗口增幅红线（%） | `15.0` |
+| `CODEXMCP_MAX_7D_DELTA_PCT` | 单任务 7 天窗口增幅红线（%） | `5.0` |
+| `CODEX_BIN_PATH` | POSIX 下手动指定 `codex` 可执行文件绝对路径 | 自动探测 |
+| `CODEX_JS_PATH` | 手动指定 `@openai/codex/bin/codex.js` 路径 | 自动探测 |
+| `CODEX_HOME` | 自定义 Codex 配置与 `sessions` 目录 | `~/.codex` |
 
 ---
 
-## 🤝 贡献指南
-
-<details>
-<summary>我们欢迎所有形式的贡献！</summary>
-
-### 开发环境配置
+## 五、开发与测试
 
 ```bash
-# 克隆仓库
-git clone https://github.com/GuDaStudio/codexmcp.git
-cd codexmcp
-
-# 安装依赖
-uv sync
+uv run pytest -v
 ```
-
-### 提交规范
-
-- 遵循 [Conventional Commits](https://www.conventionalcommits.org/)
-- 提交测试用例
-- 更新文档
-
-</details>
-
-
 
 ---
 
 ## 📄 许可证
 
-本项目采用 [MIT License](LICENSE) 开源协议。
-Copyright (c) 2025 [guda.studio](mailto:gudaclaude@gmail.com)
-
----
-<div align="center">
-
-## 用 🌟 为本项目助力~
-[![Star History Chart](https://api.star-history.com/svg?repos=GuDaStudio/codexmcp&type=date&legend=top-left)](https://www.star-history.com/#GuDaStudio/codexmcp&type=date&legend=top-left)
-
-</div>
+本项目基于 [GuDaStudio/codexmcp](https://github.com/GuDaStudio/codexmcp) 遵循 [MIT License](LICENSE) 开源。

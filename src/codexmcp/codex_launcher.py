@@ -11,12 +11,19 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tomllib
 
 
 _WINDOWS = os.name == "nt"
 _CODEX_JS = Path("@openai", "codex", "bin", "codex.js")
 _BARE_KEY = re.compile(r"[A-Za-z0-9_-]+\Z")
+_SYSTEM_BIN_DIRS = (Path("/opt/homebrew/bin"), Path("/usr/local/bin"))
+_USER_BIN_DIRS = (
+    ".local/bin", ".npm-global/bin", ".volta/bin", ".bun/bin",
+    "Library/pnpm", ".local/share/pnpm",
+)
+_NODE_VERSION = re.compile(r"v?(\d+)\.(\d+)\.(\d+)")
 
 
 @lru_cache(maxsize=1)
@@ -34,7 +41,7 @@ def _npm_global_root(npm: str) -> Path | None:
 
 
 def resolve_codex_base_cmd() -> list[str]:
-    """Prefer the npm JavaScript entry point on Windows to bypass the cmd shim."""
+    """Find Codex on PATH or in platform-specific install locations."""
     if _WINDOWS:
         js_override = os.environ.get("CODEX_JS_PATH")
         if js_override:
@@ -55,8 +62,84 @@ def resolve_codex_base_cmd() -> list[str]:
                 js_path = root / _CODEX_JS
                 if js_path.is_file():
                     return [shutil.which("node.exe") or "node.exe", str(js_path.resolve())]
+    else:
+        bin_override = os.environ.get("CODEX_BIN_PATH")
+        if bin_override:
+            executable = Path(bin_override).expanduser().absolute()
+            if executable.is_file() and os.access(executable, os.X_OK):
+                return [str(executable)]
 
-    return [shutil.which("codex") or "codex"]
+        js_override = os.environ.get("CODEX_JS_PATH")
+        if js_override:
+            js_path = Path(js_override).expanduser().resolve()
+            if js_path.is_file():
+                node = shutil.which("node")
+                return [str(Path(node).absolute()) if node else "node", str(js_path)]
+
+    executable = shutil.which("codex")
+    if _WINDOWS:
+        return [executable or "codex"]
+    if executable:
+        return [str(Path(executable).absolute())]
+
+    home = Path.home()
+    for directory in (*_SYSTEM_BIN_DIRS, *(home / path for path in _USER_BIN_DIRS)):
+        candidate = directory / "codex"
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return [str(candidate)]
+
+    nvm_candidates = []
+    for candidate in (home / ".nvm/versions/node").glob("*/bin/codex"):
+        version = _NODE_VERSION.fullmatch(candidate.parent.parent.name)
+        if version and candidate.is_file() and os.access(candidate, os.X_OK):
+            nvm_candidates.append((tuple(map(int, version.groups())), candidate))
+    if nvm_candidates:
+        return [str(max(nvm_candidates)[1])]
+    return ["codex"]
+
+
+def resolve_codex_home(codex_home: str | os.PathLike[str] | None = None) -> Path:
+    return Path(codex_home or os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser().absolute()
+
+
+def build_subprocess_env(
+    base_cmd: Sequence[str], codex_home: str | os.PathLike[str] | None = None,
+) -> dict[str, str]:
+    """Give Codex and its child commands access to the selected install's bin directory."""
+    env = os.environ.copy()
+    executable = base_cmd[0] if base_cmd else None
+    if executable and not os.path.dirname(executable):
+        executable = shutil.which(executable)
+    directories = [str(Path(executable).absolute().parent)] if executable else []
+    if sys.platform == "darwin":
+        directories.extend(str(path) for path in _SYSTEM_BIN_DIRS if path.is_dir())
+    if directories:
+        existing = env["PATH"].split(os.pathsep) if "PATH" in env else os.defpath.split(os.pathsep)
+        seen = set()
+        path = []
+        for directory in (*directories, *existing):
+            key = os.path.normcase(os.path.normpath(directory)) if directory else ""
+            if key not in seen:
+                path.append(directory)
+                seen.add(key)
+        env["PATH"] = os.pathsep.join(path)
+    env["CODEX_HOME"] = str(resolve_codex_home(codex_home))
+    return env
+
+
+def profile_exists(profile: str, codex_home: str | os.PathLike[str] | None = None) -> bool:
+    """Check named profile files and legacy tables in the active Codex home."""
+    if not profile or any(char in profile for char in "/\\:"):
+        return False
+    directory = resolve_codex_home(codex_home)
+    try:
+        if (directory / f"{profile}.config.toml").is_file():
+            return True
+        with (directory / "config.toml").open("rb") as file:
+            profiles = tomllib.load(file).get("profiles")
+    except (OSError, ValueError):
+        return False
+    return isinstance(profiles, dict) and isinstance(profiles.get(profile), dict)
 
 
 def _toml_string(value: str) -> str:
@@ -102,8 +185,7 @@ def load_profile_overrides(
     if any(char in profile for char in "/\\:"):
         raise ValueError("Expected a profile name without a directory or drive")
 
-    home = codex_home if codex_home is not None else os.environ.get("CODEX_HOME")
-    directory = Path(home).expanduser() if home else Path.home() / ".codex"
+    directory = resolve_codex_home(codex_home)
     try:
         with (directory / f"{profile}.config.toml").open("rb") as file:
             table = tomllib.load(file)

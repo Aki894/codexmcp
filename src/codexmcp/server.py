@@ -12,6 +12,7 @@ from typing import Annotated, Any, Literal
 from mcp.server.fastmcp import FastMCP
 from pydantic import Field
 
+from .codex_launcher import profile_exists
 from .task_manager import TaskManager
 from .watchdog import WatchdogConfig
 
@@ -56,10 +57,14 @@ async def _start(
     image: list[Path], model: str, yolo: bool, profile: str,
     config: WatchdogConfig, initial_wait_sec: float = 0,
 ) -> dict[str, Any]:
+    if not profile:
+        default_profile = os.getenv("CODEXMCP_DEFAULT_PROFILE", "")
+        if profile_exists(default_profile, task_manager.codex_home):
+            profile = default_profile
     return await task_manager.start(
         prompt, cd, sandbox=sandbox, session_id=session_id.strip() or None,
         skip_git_repo_check=skip_git_repo_check, image=image, model=model or None, yolo=yolo,
-        profile=profile or os.getenv("CODEXMCP_DEFAULT_PROFILE") or None,
+        profile=profile or None,
         config=config, initial_wait_sec=initial_wait_sec,
     )
 
